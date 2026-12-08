@@ -104,14 +104,36 @@ static SourceRange Get_Range_For_Rewriter(const ASTUnit *ast, const SourceRange 
     start = sm.getExpansionLoc(start);
   }
 
+  /* Same for the end: Lexer::getLocForEndOfToken returns an invalid location
+     for a token inside a macro expansion, unless it is the last one.  */
+  SourceLocation end_tok = range.getEnd();
+  if (!end_tok.isFileID()) {
+    end_tok = sm.getExpansionRange(end_tok).getEnd();
+  }
+
   SourceLocation end = Lexer::getLocForEndOfToken(
-      range.getEnd(),
+      end_tok,
       0,
       sm,
       ast->getLangOpts());
 
   SourceRange new_range(start, end);
   return new_range;
+}
+
+/* Check if decl may be one of the symbols we want to externalize/rename.
+   Only functions and variables with global storage qualify: fields,
+   parameters and automatic variables may share the name of such symbol but
+   are not it.  */
+static bool Is_Externalizable_Decl(const ValueDecl *decl)
+{
+  if (isa<FunctionDecl>(decl))
+    return true;
+
+  if (const VarDecl *var = dyn_cast<VarDecl>(decl))
+    return var->hasGlobalStorage();
+
+  return false;
 }
 
 class ExternalizerVisitor: public RecursiveASTVisitor<ExternalizerVisitor>
@@ -138,8 +160,10 @@ class ExternalizerVisitor: public RecursiveASTVisitor<ExternalizerVisitor>
      * found is not in the hash, just continue to the next symbol.
      */
     SymbolUpdateStatus *sym = SE.getSymbolsUpdateStatus(decl->getName());
-    if (sym == nullptr)
+    if (sym == nullptr || !Is_Externalizable_Decl(decl))
       return VISITOR_CONTINUE;
+
+    Record_Macro_Arg_Location(decl->getLocation());
 
     ExternalizationType type = sym->ExtType;
     if (type == ExternalizationType::STRONG) {
@@ -233,6 +257,9 @@ class ExternalizerVisitor: public RecursiveASTVisitor<ExternalizerVisitor>
     if (sym == nullptr)
       return VISITOR_CONTINUE;
 
+    if (Is_Externalizable_Decl(decl))
+      Record_Macro_Arg_Location(expr->getLocation());
+
     /* Get the first effective use, which means an DeclRefExpr of a decl that
        will not be removed by the Closure.  */
     if (sym->FirstUse == nullptr) {
@@ -269,6 +296,17 @@ class ExternalizerVisitor: public RecursiveASTVisitor<ExternalizerVisitor>
   }
 
   private:
+
+  /* In case loc comes from a macro, remember where its token is spelled so
+     Rewrite_Macros knows this identifier in the macro expansion really
+     refers to the symbol.  */
+  void Record_Macro_Arg_Location(SourceLocation loc)
+  {
+    if (loc.isMacroID()) {
+      SourceManager &sm = SE.AST.getSourceManager();
+      SE.MacroArgSymbolLocs.insert(sm.getSpellingLoc(loc));
+    }
+  }
 
   /** A reference to SymbolExternalizer.  */
   SymbolExternalizer &SE;
@@ -834,6 +872,12 @@ void SymbolExternalizer::Rewrite_Macros(void)
       auto ranges = Get_Range_Of_Identifier_In_Macro_Expansion(exp);
 
       for (auto &tok_range : ranges) {
+        /* Only rewrite identifiers that the AST tells us refer to the
+           symbol.  Something like `offsetof(struct foo, bar)` or `ID(p->foo)`
+           also matches by name but is a tag or member, not the symbol.  */
+        if (MacroArgSymbolLocs.count(tok_range.second.getBegin()) == 0)
+          continue;
+
         // At this point, tok_range will contain a valid symbol
         SymbolUpdateStatus *sym = getSymbolsUpdateStatus(tok_range.first);
         if (sym->Needs_Sym_Rename())

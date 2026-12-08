@@ -22,6 +22,7 @@
 #include <clang/Tooling/Tooling.h>
 #include <clang/Rewrite/Core/Rewriter.h>
 #include "llvm/ADT/StringMap.h"
+#include <set>
 
 using namespace clang;
 
@@ -458,6 +459,13 @@ class SymbolExternalizer
 
   /** Symbols and its externalization type */
   llvm::StringMap<SymbolUpdateStatus> SymbolsMap;
+
+  /** Spelling locations of identifiers written in macro arguments which
+      actually refer to a symbol in SymbolsMap (either a reference or the
+      name of its declaration).  Only these are rewritten on macro expansions,
+      so struct tags, members and other unrelated identifiers that happen to
+      have the same name are left untouched.  */
+  std::set<SourceLocation> MacroArgSymbolLocs;
 
   /* ClosureVisitor to compute the closure.  */
   DeclClosureVisitor ClosureVisitor;
